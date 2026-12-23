@@ -13,7 +13,7 @@ html,body{background:#132b30;position:fixed;inset:0}
 #app{position:absolute;inset:0}
 #game{display:block;cursor:pointer;outline:none}
 </style>
-<meta name="yuch-version" content="0.3.0">
+<meta name="yuch-version" content="0.4.0">
 <meta name="theme-color" content="#132b30"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Шелест">
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png"><link rel="icon" type="image/png" sizes="16x16" href="./favicon-16.png"><link rel="shortcut icon" href="./favicon.ico"><link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
@@ -26,13 +26,30 @@ html,body{background:#132b30;position:fixed;inset:0}
 const scaleSound = (() => {
   let context, bus, bank, bankRate;
   const voices = new Set(), grains = new Set();
-  let brushNext = 0, grainIndex = 0;
+  let brushNext = 0, ridgeNext = 0, grainIndex = 0;
   // At most a short ending of an initial stroke may have to wait until the
   // browser grants audio. Never queue a whole swipe against a frozen clock.
   const waiting = [];
   let lastCrossing = -Infinity;
+  // Align an initially suspended swipe with the moving front. Starting the
+  // original sample at zero upon release would repeat the first impact.
+  function startVoice(v){
+    if(v.started || context.state!=='running')return;
+    const elapsed=(performance.now()/1000-v.start);
+    const offset=v.stroke?Math.max(0,elapsed):0;
+    if(offset>=v.source.buffer.duration){
+      v.source.onended=null;
+      v.source.disconnect();v.gain.disconnect();voices.delete(v);
+      return;
+    }
+    v.started=true;
+    v.gain.gain.value=v.level*(v.brushing ? .58 : 1);
+    v.source.start(context.currentTime,offset);
+  }
   function flushStroke(){
-    if(!waiting.length || !context || context.state!=='running')return;
+    if(!context || context.state!=='running')return;
+    for(const v of voices)if(!v.started)startVoice(v);
+    if(!waiting.length)return;
     const tail=waiting.splice(0);
     if(performance.now()-lastCrossing>850)return;
     const t=context.currentTime;
@@ -205,21 +222,10 @@ const scaleSound = (() => {
   function brush(xNorm, speed, voice) {
     try {
       if (voice && !voice.brushing) {
-        voice.brushing = true;
-        if (voices.has(voice)) {
-          voice.level=0;
-          if(context.state==='running' && context.currentTime>0){
-            const now=context.currentTime;
-            voice.gain.gain.setTargetAtTime(0,now,.013);
-            voice.source.stop(now+.075);
-          }else{
-            // No initial click has sounded. Don't let it mask the gesture
-            // when the audio clock finally begins advancing.
-            voices.delete(voice);
-            voice.gain.disconnect();
-            try{voice.source.stop();}catch(_){}
-          }
-        }
+        // Keep the moving wave playing under the direct finger sounds.
+        voice.brushing=voice.stroke=true;
+        if (voices.has(voice) && voice.started)
+          voice.gain.gain.setTargetAtTime(voice.level*.58,context.currentTime,.024);
       }
       if (!context || context.state!=='running') {
         lastCrossing=performance.now();
@@ -235,14 +241,30 @@ const scaleSound = (() => {
       emitBrush(xNorm,speed,when);
     }catch(_){}
   }
-  function emitBrush(xNorm,speed,when){
+  function release(voice){
+    if(!voice?.brushing)return;
+    voice.brushing=false;
+    if(voices.has(voice) && voice.started)
+      voice.gain.gain.setTargetAtTime(voice.level,context.currentTime,.040);
+  }
+  // Secondary impacts can outlast both the large wave and the finger.
+  // Combine simultaneous neighbours into a single softer stereo grain.
+  function ridge(x,weight,count){
+    if(!context || context.state!=='running' || grains.size>=10)return;
+    const now=context.currentTime;
+    if(now<ridgeNext)return;
+    ridgeNext=now+.032;
+    const level=(.19+.51*weight)*Math.min(1.10,.83+.09*Math.sqrt(count));
+    emitBrush(x,7+17*(1-weight),now,level);
+  }
+  function emitBrush(xNorm,speed,when,level=1){
     try {
       const variant = grainIndex++ % 71;
       const mono = brushSample(sourceRate,speed,variant);
       const pan = (clamp(xNorm)-.5)*.89;
       const buffer = context.createBuffer(2,mono.length,sourceRate);
       for (let ch=0; ch<2; ch++) {
-        const dst=buffer.getChannelData(ch), gain=Math.sqrt(1+(ch?pan:-pan));
+        const dst=buffer.getChannelData(ch), gain=level*Math.sqrt(1+(ch?pan:-pan));
         for (let i=0; i<mono.length; i++) dst[i]=mono[i]*gain;
       }
       const grain = context.createBufferSource();
@@ -260,7 +282,7 @@ const scaleSound = (() => {
       try { g.stop(); } catch (_) {}
       g.disconnect();
     }
-    grains.clear(); brushNext = 0;
+    grains.clear(); brushNext = ridgeNext = 0;
     for (const v of voices) {
       try { v.source.stop(); } catch (_) {}
       v.source.disconnect();
@@ -322,7 +344,7 @@ const scaleSound = (() => {
       flushStroke();
     }catch(_){}
   }
-  function play(x,y,duration,cols,rows){
+  function play(x,y,duration,cols,rows,start=performance.now()/1000){
     resume();
     if(!context || context.state==='closed')return;
     try {
@@ -333,26 +355,30 @@ const scaleSound = (() => {
       const now = context.currentTime;
       for (const v of voices) {
         v.level *= .73;
-        v.gain.gain.setTargetAtTime(v.level, now, .016);
+        if(v.started)v.gain.gain.setTargetAtTime(v.level*(v.brushing ? .58 : 1), now, .016);
         if (v.level < .16) {
-          v.gain.gain.setTargetAtTime(0, now, .01);
-          v.source.stop(now + .05);
+          if(v.started){
+            v.gain.gain.setTargetAtTime(0, now, .01);
+            v.source.stop(now + .05);
+          }else{
+            v.source.disconnect();v.gain.disconnect();v.source.onended=null;
+          }
           voices.delete(v);
         }
       }
       const source = context.createBufferSource(), gain = context.createGain();
       source.buffer = buffer;
       source.connect(gain); gain.connect(bus);
-      const voice = {source, gain, level:1};
+      const voice = {source,gain,level:1,start,started:false,brushing:false,stroke:false};
       source.onended = () => {
         source.disconnect(); gain.disconnect(); voices.delete(voice);
       };
       voices.add(voice);
-      source.start();
+      startVoice(voice);
       return voice;
     } catch (_) { /* A denied audio session must never interrupt the visual wave. */ }
   }
-  return {play, silence, synthesize, resume, brushSample, brush};
+  return {play, silence, synthesize, resume, brushSample, brush, release, ridge};
 })();
 
 // Orthographic projection. Each top hinge stays locked to the grid. The
@@ -699,11 +725,12 @@ function pose(m,lift,sink,snap,above){
 }
 function createWave(cols,rows,x,y,palette,start){
     const far=Math.hypot(Math.max(x,cols-1-x),Math.max(y,rows-1-y))||1;
-    const diagonal=Math.hypot(cols-1,rows-1)||1;
-    // Double screen travel time. The synthesizer receives this exact duration.
-    const travel=2*(.665+.89*far/diagonal);
+    // A crest travels from the centre of the first row to the centre of
+    // the last in two seconds, independent of which tile started it.
+    const step=2/Math.max(1,rows-1);
+    const travel=far*step;
     const delay=new Float32Array(cols*rows);
-    for(let i=0;i<delay.length;i++)delay[i]=Math.hypot(i%cols-x,Math.floor(i/cols)-y)/far*travel;
+    for(let i=0;i<delay.length;i++)delay[i]=Math.hypot(i%cols-x,Math.floor(i/cols)-y)*step;
     return {start,palette,travel,delay,end:start+travel+.29};
 }
 // Rasterise each segment using the next vertical / horizontal boundary.
@@ -737,7 +764,7 @@ function brushCell(cells,cols,rows,x,y,palette,time){
             if(m.trail&&m.trail.palette===palette&&m.trail.distance===d&&time-m.trail.time<.05)continue;
             const weight=1-smooth(d/radius);
             const tint=variation(i,j,palette);
-            m.trail={time,rank,distance:d,weight,palette,tintPos:tint,
+            m.trail={time,rank,distance:d,contact:time+d*.136,sounded:d===0,weight,palette,tintPos:tint,
                 rgb:[0,1,2].map(k=>pigment(palette,tint,k)/255)};
         }
     }
@@ -746,7 +773,7 @@ function brushCell(cells,cols,rows,x,y,palette,time){
 // marks are left on top of the selected full-screen palette.
 function addTrail(m,now,lift,sink,snap,above){
     const a=m.trail;
-    const t=now-a.time-a.distance*.136;
+    const t=now-a.contact;
     const strength=a.weight;
     const age=1-smooth(clamp01((t-.32)/.87));
     const mix=age*strength*(a.distance===0?1:smooth(clamp01((t+.028)/.064)));
@@ -773,6 +800,7 @@ function addTrail(m,now,lift,sink,snap,above){
 }
 
 function animate(cells,cols,tone,waves,now){
+    let power=0,pan=0,hits=0;
     for(let i=0;i<cells.length;i++){
         const m=cells[i];
         let paint=tone,lift=0,sink=0,snap=0;
@@ -802,9 +830,22 @@ function animate(cells,cols,tone,waves,now){
         }
         glaze(m,paint);
         const above=i>=cols?cells[i-cols]:null;
-        if(m.trail)addTrail(m,now,lift,sink,snap,above);
+        if(m.trail){
+            // Only surviving impulses produce a sound. The directly touched
+            // tile has already sounded in the pointer handler.
+            const a=m.trail;
+            if(!a.sounded && now>=a.contact){
+                a.sounded=true;
+                if(now-a.contact<.080){
+                    const weight=.15+.85*a.weight;
+                    power+=weight; pan+=weight*(m.x+.5)/cols; hits++;
+                }
+            }
+            addTrail(m,now,lift,sink,snap,above);
+        }
         else pose(m,lift,sink*(1-lift),snap,above);
     }
+    if(hits)scaleSound.ridge(pan/power,power/hits,hits);
 }
 function createMechanic(){
     let canvas=document.getElementById('game'),render,cols,rows,points=[];
@@ -847,7 +888,7 @@ function createMechanic(){
         const scale=Math.min(devicePixelRatio||1,3,Math.sqrt(3300000/(width*height)),4000/Math.max(width,height));
         const w=Math.round(scale*width),h=Math.round(scale*height);
         if(!force&&w===prevW&&h===prevH)return;
-        if(prevW!==undefined){fingers.clear();brushUntil=0;}
+        if(prevW!==undefined){clearFingers();brushUntil=0;}
         prevW=w;prevH=h;canvas.width=w;canvas.height=h;
         // A whole number of tiles always spans the screen. On a 390 pt
         // phone this is 10 columns, with a square physical footprint.
@@ -892,7 +933,7 @@ function createMechanic(){
         if(waves.length>=20)tone=waves.shift().palette;
         waves.push(wave);sync();
         if(!frame)frame=requestAnimationFrame(tick);
-        return {voice:scaleSound.play(wave.ux,wave.uy,wave.travel,cols,rows),palette:target};
+        return {voice:scaleSound.play(wave.ux,wave.uy,wave.travel,cols,rows,wave.start),palette:target};
     }
     function chooseInk(base){
         const active=Array.from(fingers.values(),p=>p.ink);
@@ -946,8 +987,14 @@ function createMechanic(){
         }
     }
     function endStroke(e){
+        const p=fingers.get(e.pointerId);
+        if(p?.drawing)scaleSound.release(p.voice);
         fingers.delete(e.pointerId);
         if(canvas.hasPointerCapture?.(e.pointerId))canvas.releasePointerCapture(e.pointerId);
+    }
+    function clearFingers(){
+        for(const p of fingers.values())if(p.drawing)scaleSound.release(p.voice);
+        fingers.clear();
     }
     function onUp(e){
         // Some screens report the final few pixels only on pointerup.
@@ -956,7 +1003,7 @@ function createMechanic(){
         endStroke(e);
     }
     bindRenderer();resize();
-    window.addEventListener('blur',()=>fingers.clear());
+    window.addEventListener('blur',clearFingers);
     window.addEventListener('resize',()=>resize());
     window.visualViewport?.addEventListener('resize',()=>resize());
     window.addEventListener('pageshow',()=>{resize();if(!frame)tick();});
@@ -976,7 +1023,7 @@ createMechanic();
 </script>
 <script id="yuch-pwa-loader">
 (()=>{
- const VERSION="0.3.0", REQUIRED=["./index.html"];
+ const VERSION="0.4.0", REQUIRED=["./index.html"];
  const set=(state,text)=>{document.documentElement.dataset.yuchOffline=state;document.documentElement.dataset.yuchOfflineDetail=text;};
  const workerVersion=controller=>new Promise(resolve=>{if(!controller)return resolve(null);const ch=new MessageChannel();const timeout=setTimeout(()=>{ch.port1.close();resolve(null);},1000);ch.port1.onmessage=e=>{clearTimeout(timeout);ch.port1.close();resolve(e.data);};try{controller.postMessage('YUCH_VERSION',[ch.port2]);}catch(e){clearTimeout(timeout);resolve(null);}});
  async function verify(reg){
