@@ -13,7 +13,7 @@ html,body{background:#132b30;position:fixed;inset:0}
 #app{position:absolute;inset:0}
 #game{display:block;cursor:pointer;outline:none}
 </style>
-<meta name="yuch-version" content="0.2.0">
+<meta name="yuch-version" content="0.3.0">
 <meta name="theme-color" content="#132b30"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Шелест">
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png"><link rel="icon" type="image/png" sizes="16x16" href="./favicon-16.png"><link rel="shortcut icon" href="./favicon.ico"><link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
@@ -27,6 +27,21 @@ const scaleSound = (() => {
   let context, bus, bank, bankRate;
   const voices = new Set(), grains = new Set();
   let brushNext = 0, grainIndex = 0;
+  // At most a short ending of an initial stroke may have to wait until the
+  // browser grants audio. Never queue a whole swipe against a frozen clock.
+  const waiting = [];
+  let lastCrossing = -Infinity;
+  function flushStroke(){
+    if(!waiting.length || !context || context.state!=='running')return;
+    const tail=waiting.splice(0);
+    if(performance.now()-lastCrossing>850)return;
+    const t=context.currentTime;
+    for(let i=0;i<tail.length;i++){
+      const {x,speed}=tail[i];
+      emitBrush(x,speed,t+.030*i);
+    }
+    brushNext=t+.030*tail.length;
+  }
   const clamp = (x, max = 1) => Math.min(max, Math.max(0, x));
   function random(seed) {
     let n = seed || 1;
@@ -105,8 +120,8 @@ const scaleSound = (() => {
         R[offset + i] += clip[i] * right;
       }
     }
-    knock(0, x, .54, true);
-    knock(.015 + .003*rnd(), x, .185);
+    knock(0, x, .715, true);
+    knock(.015 + .003*rnd(), x, .267);
 
     // Pool near-simultaneous impacts in narrow expanding annuli. Clipping the
     // annuli to the grid gives a natural crescendo and isolated last corners.
@@ -138,13 +153,15 @@ const scaleSound = (() => {
       const position = b.pan / b.count;
       const depth = Math.min(1, center / Math.max(duration, .001));
       const fullness = Math.sqrt(b.count / peak);
-      const amp = (.062 + fullness * .25) * (1 - .34 * depth ** 3) * (.84 + .28*rnd());
+      // Slower propagation and fewer tiles reduce average signal energy.
+      // Compensate that loss in addition to the requested 2x rustle level.
+      const amp = 2.38 * (.062 + fullness * .25) * (1 - .34 * depth ** 3) * (.84 + .28*rnd());
       knock(center, position + (rnd()-.5)*.24, amp);
       if (b.count > 1) knock(center + .005 + rnd()*.007, position + (rnd()-.5)*.57, amp * .49);
       if (b.count > 3) knock(center - .007 - rnd()*.008, position + (rnd()-.5)*.65, amp * .29);
       if (b.count > 6) knock(center + .014 + rnd()*.007, position + (rnd()-.5)*.82, amp * .31);
     }
-    if (w*h > 1) knock(duration + .012, u < w/2 ? .82 : .18, .066);
+    if (w*h > 1) knock(duration + .012, u < w/2 ? .82 : .18, .157);
     // Quiet stereo early reflections, truncated with a short tail.
     const a = Math.round(.0087 * rate), b = Math.round(.0126 * rate);
     for (let i = length - 1; i >= b; i--) {
@@ -180,29 +197,47 @@ const scaleSound = (() => {
       peak = Math.max(peak,Math.abs(out[i]));
       tail *= decay; start *= attack; tap *= dry;
     }
-    const gain = (.242-.077*t)*(.89+.14*rnd())/peak;
+    const gain = 2 * (.242-.077*t)*(.89+.14*rnd())/peak;
     for (let i=0; i<out.length; i++) out[i] *= gain;
     return out;
   }
 
   function brush(xNorm, speed, voice) {
-    if (!context || context.state==='closed') return;
     try {
-      const now = context.currentTime;
       if (voice && !voice.brushing) {
         voice.brushing = true;
         if (voices.has(voice)) {
-          voice.level = 0;
-          voice.gain.gain.setTargetAtTime(0, now, .013);
-          voice.source.stop(now+.075);
+          voice.level=0;
+          if(context.state==='running' && context.currentTime>0){
+            const now=context.currentTime;
+            voice.gain.gain.setTargetAtTime(0,now,.013);
+            voice.source.stop(now+.075);
+          }else{
+            // No initial click has sounded. Don't let it mask the gesture
+            // when the audio clock finally begins advancing.
+            voices.delete(voice);
+            voice.gain.disconnect();
+            try{voice.source.stop();}catch(_){}
+          }
         }
       }
-      // Interpolated crossings often arrive in one pointer event. Space
-      // them slightly, without accumulating sound behind a fast stroke.
-      if (brushNext > now+.016 || grains.size>=8) return;
-      const when = Math.max(now,brushNext);
+      if (!context || context.state!=='running') {
+        lastCrossing=performance.now();
+        waiting.push({x:xNorm,speed});
+        if(waiting.length>6)waiting.shift();
+        return;
+      }
+      flushStroke();
+      const now=context.currentTime;
+      if(brushNext>now+.016||grains.size>=8)return;
+      const when=Math.max(now,brushNext);
+      brushNext=when+.0125+((grainIndex%71*19)%29)*.00014;
+      emitBrush(xNorm,speed,when);
+    }catch(_){}
+  }
+  function emitBrush(xNorm,speed,when){
+    try {
       const variant = grainIndex++ % 71;
-      brushNext = when + .0125 + ((variant*19)%29)*.00014;
       const mono = brushSample(sourceRate,speed,variant);
       const pan = (clamp(xNorm)-.5)*.89;
       const buffer = context.createBuffer(2,mono.length,sourceRate);
@@ -220,6 +255,7 @@ const scaleSound = (() => {
   }
 
   function silence() {
+    waiting.length=0;
     for (const g of grains) {
       try { g.stop(); } catch (_) {}
       g.disconnect();
@@ -242,18 +278,14 @@ const scaleSound = (() => {
     else setTimeout(warm, 40);
   }
 
-  // Some mobile browsers recognise the release as the unlocking gesture.
+  // Call synchronously from the actual input event. A touch may be
+  // authorised on pointerup or touchend even after an earlier resume failed.
   function resume() {
-    if (context && context.state !== 'running' && context.state !== 'closed' && (voices.size || grains.size))
-      context.resume().catch(()=>{});
-  }
-
-  function play(x, y, duration, cols, rows) {
-    const Audio = window.AudioContext || window.webkitAudioContext;
-    if (!Audio) return;
+    const Audio=window.AudioContext||window.webkitAudioContext;
+    if(!Audio)return;
     try {
-      if (!context || context.state === 'closed') {
-        silence();
+      if(!context||context.state==='closed'){
+        if(context)silence();
         context = new Audio({latencyHint: 'interactive'});
         bus = context.createDynamicsCompressor();
         bus.threshold.value = -6;
@@ -261,9 +293,39 @@ const scaleSound = (() => {
         bus.ratio.value = 8;
         bus.attack.value = .002;
         bus.release.value = .10;
-        bus.connect(context.destination);
+        // Allow a transient to pass unmodified up to -2.2 dBFS. A smooth
+        // ceiling stops combined waves from overdriving the speakers.
+        const pad=context.createGain(), guard=context.createWaveShaper();
+        pad.gain.value=.25;
+        const curve=new Float32Array(4097);
+        for(let i=0;i<curve.length;i++){
+          const x=(i-2048)/512, a=Math.abs(x);
+          curve[i]=a<=.78?x:Math.sign(x)*(.78+.18*Math.tanh((a-.78)/.18));
+        }
+        guard.curve=curve;
+        bus.connect(pad); pad.connect(guard); guard.connect(context.destination);
+        context.addEventListener?.('statechange',flushStroke);
       }
-      if (context.state !== 'running') context.resume().catch(()=>{});
+      if(context.state!=='running'){
+        const ctx=context;
+        try{ctx.resume().then(flushStroke).catch(()=>{});}catch(_){}
+        // Start an inaudible one-frame buffer in the gesture itself. This
+        // wakes up mobile audio even when a swipe never generates a click.
+        if(ctx.state!=='running'){
+          const warm=ctx.createBufferSource();
+          warm.buffer=ctx.createBuffer(1,1,ctx.sampleRate||sourceRate);
+          warm.connect(ctx.destination);
+          warm.onended=()=>warm.disconnect();
+          warm.start(0);
+        }
+      }
+      flushStroke();
+    }catch(_){}
+  }
+  function play(x,y,duration,cols,rows){
+    resume();
+    if(!context || context.state==='closed')return;
+    try {
       const data = synthesize(sourceRate, x, y, duration, cols, rows);
       const buffer = context.createBuffer(2, data[0].length, sourceRate);
       buffer.getChannelData(0).set(data[0]);
@@ -467,13 +529,13 @@ function build2D(canvas){
     let w,h,res,sheen,light,grain;
     const cache=new Map();
     function stamp(m,palette=m.palette,tint=m.tintPos){
-        const level=Math.floor(tint*12), lift=Math.round(m.rise*9), hit=Math.round(m.snap*2);
-        const key=palette*1024+level*64+lift*4+hit;
+        const level=Math.floor(tint*canvasShades), lift=Math.round(m.rise*9), hit=Math.round(m.snap*2);
+        const key=(palette*canvasShades+level)*64+lift*4+hit;
         let item=cache.get(key);
         if(item) return item;
-        if(cache.size>520) cache.delete(cache.keys().next().value);
-        const p=ramps[palette],f=(level+.5)/12;
-        const rgb=[0,1,2].map(j=>p[0][j]*(1-f)+p[1][j]*f);
+        if(cache.size>=640) cache.delete(cache.keys().next().value);
+        const f=(level+.5)/canvasShades;
+        const rgb=[0,1,2].map(j=>pigment(palette,f,j));
         const col=(d,b=0)=>'rgb('+rgb.map(s=>Math.round(Math.min(255,s*d+b))).join(',')+')';
         const img=document.createElement('canvas');
         img.width=img.height=res;
@@ -579,6 +641,20 @@ const ramps=[
     [[ 49,110,137],[108,182,193]],  // celadon
     [[131, 73, 52],[212,128, 84]]   // copper
 ];
+// Keep each family centred on its old hue. Deeper shadows and a lightly
+// pearl-tinted upper range give the different glazes room to stand apart.
+const glazes=ramps.map(([dark,light])=>{
+    const shadow=dark.map((v,k)=>v*[.76,.762,.795][k]);
+    const body=dark.map((v,k)=>(v+light[k])*.5);
+    const pearl=light.map((v,k)=>v+(255-v)*[.154,.18,.185][k]);
+    return [shadow,body,pearl];
+});
+const canvasShades=48;
+function pigment(tone,t,k){
+    const steps=glazes[tone],i=t<.5?0:1;
+    const a=steps[i][k],b=steps[i+1][k];
+    return a+(b-a)*(2*t-i);
+}
 const mid=ramps.map(([a,b])=>a.map((n,i)=>(n+b[i])/2));
 const difference=(x,y)=>Math.hypot(...mid[x].map((n,i)=>n-mid[y][i]));
 const clamp01=v=>Math.min(1,Math.max(0,v));
@@ -589,7 +665,8 @@ function variation(x,y,tone){
     let n=randSeed^Math.imul(x+417,0x1f1f1f1f)^Math.imul(y+101,0x339af239)^Math.imul(tone+93,0xd18c2d13);
     n=Math.imul(n^(n>>>16),0x7feb352d);n=Math.imul(n^(n>>>15),0x846ca68b);
     n=(n^(n>>>16))>>>0;
-    return .02+.96*(.78*(n&65535)+.22*(n>>>16))/65536;
+    // A uniform draw gives the light and dark ends equal representation.
+    return (n+.5)/4294967296;
 }
 function makeCells(cols,rows){
     return Array.from({length:cols*rows},(_,i)=>{
@@ -605,10 +682,10 @@ function makeCells(cols,rows){
 function glaze(m,tone){
     if(m.palette===tone&&!m.wash)return;
     m.wash=0;
-    const [a,b]=ramps[tone],t=variation(m.x,m.y,tone);
-    m.r=(a[0]+(b[0]-a[0])*t)/255;
-    m.g=(a[1]+(b[1]-a[1])*t)/255;
-    m.b=(a[2]+(b[2]-a[2])*t)/255;
+    const t=variation(m.x,m.y,tone);
+    m.r=pigment(tone,t,0)/255;
+    m.g=pigment(tone,t,1)/255;
+    m.b=pigment(tone,t,2)/255;
     m.palette=tone;m.tintPos=t;
 }
 function pose(m,lift,sink,snap,above){
@@ -623,7 +700,8 @@ function pose(m,lift,sink,snap,above){
 function createWave(cols,rows,x,y,palette,start){
     const far=Math.hypot(Math.max(x,cols-1-x),Math.max(y,rows-1-y))||1;
     const diagonal=Math.hypot(cols-1,rows-1)||1;
-    const travel=.665+.89*far/diagonal;
+    // Double screen travel time. The synthesizer receives this exact duration.
+    const travel=2*(.665+.89*far/diagonal);
     const delay=new Float32Array(cols*rows);
     for(let i=0;i<delay.length;i++)delay[i]=Math.hypot(i%cols-x,Math.floor(i/cols)-y)/far*travel;
     return {start,palette,travel,delay,end:start+travel+.29};
@@ -658,9 +736,9 @@ function brushCell(cells,cols,rows,x,y,palette,time){
             if(m.trail&&m.trail.rank>rank)continue;
             if(m.trail&&m.trail.palette===palette&&m.trail.distance===d&&time-m.trail.time<.05)continue;
             const weight=1-smooth(d/radius);
-            const tint=variation(i,j,palette),[low,high]=ramps[palette];
+            const tint=variation(i,j,palette);
             m.trail={time,rank,distance:d,weight,palette,tintPos:tint,
-                rgb:low.map((c,k)=>(c+(high[k]-c)*tint)/255)};
+                rgb:[0,1,2].map(k=>pigment(palette,tint,k)/255)};
         }
     }
 }
@@ -668,7 +746,7 @@ function brushCell(cells,cols,rows,x,y,palette,time){
 // marks are left on top of the selected full-screen palette.
 function addTrail(m,now,lift,sink,snap,above){
     const a=m.trail;
-    const t=now-a.time-a.distance*.068;
+    const t=now-a.time-a.distance*.136;
     const strength=a.weight;
     const age=1-smooth(clamp01((t-.32)/.87));
     const mix=age*strength*(a.distance===0?1:smooth(clamp01((t+.028)/.064)));
@@ -700,17 +778,17 @@ function animate(cells,cols,tone,waves,now){
         let paint=tone,lift=0,sink=0,snap=0;
         for(let j=0;j<waves.length;j++){
             const wave=waves[j],delay=wave.delay[i],t=now-wave.start-delay;
-            if(t< -Math.min(.147,delay)) continue;
+            if(t< -Math.min(.286,delay)) continue;
             // Each wave can still move a tile after a newer colour has crossed
             // it, but only the most recent arrival by touch order paints it.
-            if(t>=-Math.min(.044,.36*delay))paint=wave.palette;
+            if(t>=-Math.min(.085,.36*delay))paint=wave.palette;
             if(t>.288)continue;
             if(t<0){
-                const p=Math.max(-1,t/Math.min(delay,.147));
-                const amplitude=Math.min(1,delay/.087);
+                const p=Math.max(-1,t/Math.min(delay,.286));
+                const amplitude=Math.min(1,delay/.174);
                 const open=p<-.35?smooth((p+1)/.65):smooth(-p/.35);
                 lift=Math.max(lift,open*amplitude);
-                snap=Math.max(snap,clamp01(1+t/.051));
+                snap=Math.max(snap,clamp01(1+t/.099));
             }else{
                 const pressure=delay===0?1:.76;
                 sink=Math.max(sink,pressure*(1-smooth(clamp01(t/.081))));
@@ -749,7 +827,9 @@ function createMechanic(){
         canvas.addEventListener('pointercancel',endStroke);
         canvas.addEventListener('lostpointercapture',endStroke);
         canvas.addEventListener('contextmenu',event=>event.preventDefault());
-        canvas.addEventListener('touchend',()=>scaleSound.resume?.(),{passive:true});
+        for(const type of ['touchstart','touchend','click']){
+            canvas.addEventListener(type,()=>scaleSound.resume?.(),{capture:true,passive:true});
+        }
     }
     function sync(){
         const d=canvas.dataset;
@@ -770,8 +850,8 @@ function createMechanic(){
         if(prevW!==undefined){fingers.clear();brushUntil=0;}
         prevW=w;prevH=h;canvas.width=w;canvas.height=h;
         // A whole number of tiles always spans the screen. On a 390 pt
-        // phone this is 12 columns, with a square physical footprint.
-        const unit=Math.max(29,Math.min(57,Math.min(width,height)/12),Math.sqrt(width*height/1270),width/150,height/150);
+        // phone this is 10 columns, with a square physical footprint.
+        const unit=1.2*Math.max(29,Math.min(57,Math.min(width,height)/12),Math.sqrt(width*height/1270),width/150,height/150);
         cols=Math.max(1,Math.round(width/unit));rows=Math.max(1,Math.round(height/unit));
         if(waves.length){
             waves=waves.map(w=>createWave(cols,rows,Math.min(cols-1,Math.floor(w.ux*cols)),Math.min(rows-1,Math.floor(w.uy*rows)),w.palette,w.start))
@@ -821,7 +901,7 @@ function createMechanic(){
     }
     function onPointer(e){
         if(e.pointerType==='mouse'&&e.button!==0)return;
-        if(e.cancelable)e.preventDefault();
+        if(e.cancelable&&e.pointerType!=='touch')e.preventDefault();
         const r=canvas.getBoundingClientRect();
         const u=clamp01((e.clientX-r.left)/r.width),v=clamp01((e.clientY-r.top)/r.height);
         const made=input(u,v);if(!made)return;
@@ -846,7 +926,7 @@ function createMechanic(){
             brushCell(points,cols,rows,x,y,p.ink,now-elapsed*(1-t));
             brushCount++;
             scaleSound.brush((x+.5)/cols,speed,p.voice);
-            brushUntil=now+1.41;
+            brushUntil=now+1.60;
         });
         p.u=u;p.v=v;p.last=now;p.stamp=e.timeStamp;
     }
@@ -854,7 +934,7 @@ function createMechanic(){
         const p=fingers.get(e.pointerId);
         if(!p)return;
         if(e.type==='pointermove'&&e.pointerType==='mouse'&&e.buttons===0){endStroke(e);return;}
-        if(e.cancelable)e.preventDefault();
+        if(e.cancelable&&e.pointerType!=='touch')e.preventDefault();
         const r=canvas.getBoundingClientRect(),now=performance.now()/1000;
         const before=brushCount;
         // Coalesced paths preserve curves, including a very fast reversal.
@@ -872,6 +952,7 @@ function createMechanic(){
     function onUp(e){
         // Some screens report the final few pixels only on pointerup.
         if(fingers.has(e.pointerId))onMove(e);
+        scaleSound.resume?.();
         endStroke(e);
     }
     bindRenderer();resize();
@@ -895,7 +976,7 @@ createMechanic();
 </script>
 <script id="yuch-pwa-loader">
 (()=>{
- const VERSION="0.2.0", REQUIRED=["./index.html"];
+ const VERSION="0.3.0", REQUIRED=["./index.html"];
  const set=(state,text)=>{document.documentElement.dataset.yuchOffline=state;document.documentElement.dataset.yuchOfflineDetail=text;};
  const workerVersion=controller=>new Promise(resolve=>{if(!controller)return resolve(null);const ch=new MessageChannel();const timeout=setTimeout(()=>{ch.port1.close();resolve(null);},1000);ch.port1.onmessage=e=>{clearTimeout(timeout);ch.port1.close();resolve(e.data);};try{controller.postMessage('YUCH_VERSION',[ch.port2]);}catch(e){clearTimeout(timeout);resolve(null);}});
  async function verify(reg){
