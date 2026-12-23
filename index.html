@@ -13,7 +13,7 @@ html,body{background:#132b30;position:fixed;inset:0}
 #app{position:absolute;inset:0}
 #game{display:block;cursor:pointer;outline:none}
 </style>
-<meta name="yuch-version" content="0.4.0">
+<meta name="yuch-version" content="0.5.0">
 <meta name="theme-color" content="#132b30"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Шелест">
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png"><link rel="icon" type="image/png" sizes="16x16" href="./favicon-16.png"><link rel="shortcut icon" href="./favicon.ico"><link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png">
@@ -324,6 +324,9 @@ const scaleSound = (() => {
           const x=(i-2048)/512, a=Math.abs(x);
           curve[i]=a<=.78?x:Math.sign(x)*(.78+.18*Math.tanh((a-.78)/.18));
         }
+        // Apply the same 20% reduction to the final limited signal, including
+        // swipe contacts and simultaneous waves, without changing dynamics.
+        for(let i=0;i<curve.length;i++)curve[i]*=.80;
         guard.curve=curve;
         bus.connect(pad); pad.connect(guard); guard.connect(context.destination);
         context.addEventListener?.('statechange',flushStroke);
@@ -429,8 +432,34 @@ void main(){
     float silk = light.y;
     float glint = light.z;
     float sink = light.w;
-    float y = uv.y;
-    float x = uv.x-.5;
+    vec2 local=uv;
+    vec3 colour=tint;
+    // During a signature flip, the last two slots carry the 9-bit
+    // enamel mask and the projected height of the turning parent tile.
+    if(glint<0.){
+        float mask=-glint-2.;
+        float fold=sink;
+        local.y=.5+(uv.y-.5)/fold;
+        if(local.y<0. || local.y>1.){
+            gl_FragColor=vec4(tint*.085+.013,1.);return;
+        }
+        sink=0.;glint=.08*(1.-fold);
+        if(mask>=0.){
+            vec2 cell=floor(local*3.);
+            float bit=cell.x+3.*cell.y;
+            float lit=mod(floor(mask/exp2(bit)),2.);
+            local=fract(local*3.);
+            float shine=fract(silk*37.1+bit*.617);
+            colour=mix(vec3(.064,.096,.151)+shine*.038,
+                       vec3(1.,.759,.342)+shine*vec3(.0,.16,.30),lit);
+            env=.94+.060*env;
+            sy=.909;rise=.323;shade=.323;
+            silk=.019+.056*lit;
+            snap=(1.-fold)*.5;
+        }
+    }
+    float y = local.y;
+    float x = local.x-.5;
     float normY = (y-.006-.031*sink)/sy;
     float flare = .471+.014*clamp(normY,0.,1.);
     float bow = .085*x*x*smoothstep(.35,1.,normY);
@@ -442,13 +471,13 @@ void main(){
     float edge = smoothstep(-.058,-.003,faceD);
     float crown = 1.-smoothstep(.0,.68,length((fp+vec2(.13,.01))*vec2(1.13,.77)));
     // Coloured light bouncing off the tray is visible through the gaps.
-    vec3 base = tint * env;
+    vec3 base = colour * env;
     float backing = .10+.079*smoothstep(.05,.98,y);
     vec3 result = base*backing+vec3(.012,.017,.024);
     float recess=box(vec2(x,y-.51),vec2(.473,.453),.133);
     result += base*(.102+.095*smoothstep(.3,1.,y))*fillAt(recess);
     result *= 1.-.45*exp(-max(0.,wallD)*18.);
-    float sideLight=.35+.26*rise+.085*(.5-uv.x);
+    float sideLight=.35+.26*rise+.085*(.5-local.x);
     vec3 side = base*sideLight + vec3(.022,.023,.026);
     side += base*.105*(1.-smoothstep(-.05,.001,wallD));
     side *= 1.-.18*smoothstep(-.023,.008,wallD);
@@ -540,6 +569,10 @@ function buildGPU(canvas){
             vertices[k]=m.r;vertices[k+1]=m.g;vertices[k+2]=m.b;
             vertices[k+3]=m.sy;vertices[k+4]=m.rise;vertices[k+5]=m.snap;vertices[k+6]=m.shade;
             vertices[k+7]=m.env;vertices[k+8]=m.silk;vertices[k+9]=m.glint;vertices[k+10]=m.sink;
+            if(m.fold){
+                vertices[k+9]=m.badge>=0?-2-m.badge:-1;
+                vertices[k+10]=m.fold;
+            }
           }
         }
         gl.bufferSubData(gl.ARRAY_BUFFER,0,vertices);
@@ -561,7 +594,9 @@ function build2D(canvas){
         if(item) return item;
         if(cache.size>=640) cache.delete(cache.keys().next().value);
         const f=(level+.5)/canvasShades;
-        const rgb=[0,1,2].map(j=>pigment(palette,f,j));
+        const rgb=palette===ramps.length?[16+f*10,24+f*10,38+f*10]:
+            palette===ramps.length+1?[255,194+f*41,87+f*76]:
+            [0,1,2].map(j=>pigment(palette,f,j));
         const col=(d,b=0)=>'rgb('+rgb.map(s=>Math.round(Math.min(255,s*d+b))).join(',')+')';
         const img=document.createElement('canvas');
         img.width=img.height=res;
@@ -603,6 +638,18 @@ function build2D(canvas){
         item={img,lip:col(.47,3),bed:col(.15,5)};
         cache.set(key,item);return item;
     }
+    const fixed={rise:.323,snap:0};
+    function reverse(m,x,y){
+        const a=w/3,b=h/3;
+        c.fillStyle='#090c13';c.fillRect(Math.floor(x),Math.floor(y),Math.ceil(w)+1,Math.ceil(h)+1);
+        for(let p=0;p<9;p++){
+            const sx=x+(p%3)*a,sy=y+Math.floor(p/3)*b;
+            const lit=(m.badge>>p)&1;
+            const s=stamp(fixed,ramps.length+lit,(m.silk*37.1+p*.617)%1);
+            c.fillStyle=s.lip;c.fillRect(sx+.04*a,sy+.20*b,.92*a,.77*b);
+            c.drawImage(s.img,sx,sy,a,.91*b);
+        }
+    }
     return {name:'canvas',
       size(cols,rows){
         w=canvas.width/cols;h=canvas.height/rows;
@@ -627,7 +674,18 @@ function build2D(canvas){
       },
       paint(cells){
         for(const m of cells){
-            const x=m.x*w,y=m.y*h,item=stamp(m);
+            const x=m.x*w,y=m.y*h;
+            const turning=m.fold&&m.fold<1;
+            if(turning){
+                c.fillStyle='#090c13';c.fillRect(Math.floor(x),Math.floor(y),Math.ceil(w)+1,Math.ceil(h)+1);
+                c.save();c.translate(0,(y+h/2)*(1-m.fold));c.scale(1,m.fold);
+            }
+            if(m.badge>=0){
+                reverse(m,x,y);
+                if(turning)c.restore();
+                continue;
+            }
+            const item=stamp(m);
             const ink=m.wash>0?stamp(m,m.trail.palette,m.trail.tintPos):null;
             c.fillStyle=ink&&m.wash>.5?ink.bed:item.bed;c.fillRect(Math.floor(x),Math.floor(y),Math.ceil(w)+1,Math.ceil(h)+1);
             const top=y+m.sink*h*.031,len=h*m.sy;
@@ -639,6 +697,7 @@ function build2D(canvas){
                 c.drawImage(ink.img,x,top,w,len);
                 c.globalAlpha=1;
             }
+            if(turning)c.restore();
         }
         c.fillStyle=sheen;c.fillRect(0,0,canvas.width,canvas.height);
         c.fillStyle=light;c.fillRect(0,0,canvas.width,canvas.height);
@@ -667,9 +726,40 @@ const ramps=[
     [[ 49,110,137],[108,182,193]],  // celadon
     [[131, 73, 52],[212,128, 84]]   // copper
 ];
-// Keep each family centred on its old hue. Deeper shadows and a lightly
-// pearl-tinted upper range give the different glazes room to stand apart.
-const glazes=ramps.map(([dark,light])=>{
+// Each of 24 new pigments samples one 15 degree sector of the hue wheel.
+// Create them once per session, so a tile's glaze does not drift in motion.
+function hueRGB(h,s,l){
+    const a=s*Math.min(l,1-l);
+    return [0,8,4].map(n=>{
+        const k=(n+h/30+12)%12;
+        return 255*(l-a*Math.max(-1,Math.min(k-3,9-k,1)));
+    });
+}
+const red=ramps.length, orange=red+2;
+for(let sector=0;sector<24;sector++){
+    const h=sector===2?24.5+(Math.random()-.5)*3:15*sector+(Math.random()-.5)*(sector===0?6:15);
+    const s=[.91,.84,.98,.90,.79,.70,.65,.62,.60,.70,.77,.78,
+             .81,.82,.85,.82,.74,.70,.72,.65,.66,.72,.81,.85][sector];
+    const l=[.46,.52,.49,.52,.53,.47,.43,.45,.40,.40,.38,.38,
+             .39,.47,.54,.48,.57,.57,.53,.53,.47,.50,.51,.47][sector];
+    ramps.push([hueRGB(h,s,l-.105),hueRGB(h,s,l+.105)]);
+}
+const graphite=ramps.length, grey=graphite+1;
+ramps.push(
+    [[ 17, 17, 17],[ 77, 77, 77]],  // graphite
+    [[ 78, 78, 78],[182,182,182]],  // grey
+    [[142,142,142],[213,213,213]],  // silver
+    [[193,193,193],[251,251,251]],  // porcelain
+    [[ 66, 34, 21],[133, 80, 52]],  // dark chocolate
+    [[147,113, 75],[234,202,152]],  // sand
+    [[217,132,106],[255,207,169]],  // peach
+    [[146,169,210],[206,239,248]]   // ice
+);
+const glazes=ramps.map(([dark,light],n)=>{
+    if(n>=graphite&&n<graphite+4){
+        const a=dark[0],b=light[0];
+        return [a*.85,(a+b)*.5,b].map(v=>[v,v,v]);
+    }
     const shadow=dark.map((v,k)=>v*[.76,.762,.795][k]);
     const body=dark.map((v,k)=>(v+light[k])*.5);
     const pearl=light.map((v,k)=>v+(255-v)*[.154,.18,.185][k]);
@@ -686,6 +776,39 @@ const difference=(x,y)=>Math.hypot(...mid[x].map((n,i)=>n-mid[y][i]));
 const clamp01=v=>Math.min(1,Math.max(0,v));
 const smooth=t=>t*t*(3-2*t);
 const pick=list=>list[Math.floor(Math.random()*list.length)];
+// Deal without replacement. Prioritise contrast but never discard a colour
+// just because it is close to the previous one.
+function colourOrder(previous=[]){
+    const remaining=ramps.map((_,i)=>i), order=[], early=new Map();
+    if(!previous.length){
+        const featured=[red,grey,orange];
+        const slots=pick([[1,3,5],[2,4,6],[1,4,6],[1,3,6]]);
+        for(const slot of slots){
+            const value=pick(featured);
+            early.set(slot,value);
+            featured.splice(featured.indexOf(value),1);
+            remaining.splice(remaining.indexOf(value),1);
+        }
+    }
+    while(order.length<ramps.length){
+        const n=order.length;
+        if(early.has(n)){order.push(early.get(n));continue;}
+        const last=n?order[n-1]:previous[previous.length-1];
+        const after=early.get(n+1);
+        const apart=(a,b)=>b===undefined||difference(a,b)>100;
+        const choices=remaining.filter(i=>(n>=6||!previous.includes(i))&&apart(i,last)&&apart(i,after));
+        const id=pick(choices.length?choices:remaining);
+        remaining.splice(remaining.indexOf(id),1);
+        if(choices.length){order.push(id);continue;}
+        // A near match at the end can be inserted between two contrasting
+        // colours instead. Leave the opening sequence untouched.
+        const gaps=[];
+        for(let j=7;j<n;j++)if(apart(id,order[j-1])&&apart(id,order[j]))gaps.push(j);
+        if(gaps.length)order.splice(pick(gaps),0,id);
+        else order.push(id);
+    }
+    return order;
+}
 const randSeed=(Math.random()*0xffffffff)>>>0;
 function variation(x,y,tone){
     let n=randSeed^Math.imul(x+417,0x1f1f1f1f)^Math.imul(y+101,0x339af239)^Math.imul(tone+93,0xd18c2d13);
@@ -847,10 +970,62 @@ function animate(cells,cols,tone,waves,now){
     }
     if(hits)scaleSound.ridge(pan/power,power/hits,hits);
 }
+// A tile's reverse holds a 3 x 3 patch of enamel. Lay out the four glyphs
+// as a single centred grid, including on screens with odd row counts.
+function signatureTiles(cells,cols,rows,start){
+    const letters=[
+        [17,17,10,4,4,4,4],
+        [17,17,17,17,17,17,14],
+        [14,17,16,16,16,17,14],
+        [17,17,17,31,17,17,17]
+    ];
+    const k=Math.max(1,Math.min(Math.floor(cols*3/26),Math.floor(rows*3/10)));
+    const gap=cols*3>=26*k?2:1;
+    const textW=(20+3*gap)*k,textH=(k===1&&rows%2===0?8:7)*k;
+    let w=Math.min(cols,Math.ceil((textW+3)/3)),h=Math.min(rows,Math.ceil((textH+2)/3));
+    if(w<cols && (cols-w)%2)w++;
+    if(h<rows && (rows-h)%2)h++;
+    const x0=(cols-w)/2,y0=(rows-h)/2;
+    const insetX=Math.floor((3*w-textW)/2),insetY=Math.floor((3*h-textH)/2);
+    const pieces=[];
+    for(let j=0;j<h;j++)for(let i=0;i<w;i++){
+        const m=cells[(j+y0)*cols+i+x0];
+        let bits=0;
+        for(let p=0;p<9;p++){
+            const u=i*3+p%3-insetX,v=j*3+Math.floor(p/3)-insetY;
+            if(u<0||u>=textW||v<0||v>=textH)continue;
+            const x=Math.floor(u/k),c=Math.floor(x/(5+gap)),col=x%(5+gap);
+            const row=Math.floor((v+.5)*7/textH);
+            if(col<5 && (letters[c][row]&(16>>col)))bits|=1<<p;
+        }
+        const delay=.056+.53*i/Math.max(1,w-1)+.11*Math.abs(2*(j+.5)/h-1);
+        pieces.push({m,bits,at:start+delay,clicked:false});
+    }
+    return {start,pieces,end:start+1.08};
+}
+function turnSignature(mark,cols,t){
+    let xs=0,n=0;
+    for(const item of mark.pieces){
+        const m=item.m,age=t-item.at;
+        if(age<0)continue;
+        const progress=smooth(clamp01(age/.36));
+        m.fold=Math.max(.045,Math.abs(Math.cos(Math.PI*progress)));
+        if(progress>=.5){
+            m.badge=item.bits;
+            if(!item.clicked){
+                item.clicked=true;
+                if(age<.29){xs+=(m.x+.5)/cols;n++;}
+            }
+        }
+    }
+    if(n)scaleSound.ridge(xs/n,.84,n);
+}
 function createMechanic(){
     let canvas=document.getElementById('game'),render,cols,rows,points=[];
-    let tone=pick(ramps.map((_,i)=>i)),target=tone,history=[tone],waves=[],count=0,frame=0;
+    let order=colourOrder(),index=0;
+    let tone=order[index++],target=tone,waves=[],count=0,frame=0;
     const fingers=new Map();
+    let firstStroke=false,mark=null;
     let prevW,prevH,brushUntil=0,brushCount=0;
     function bindRenderer(fallback=false){
         try{render=fallback?null:buildGPU(canvas);}catch(e){render=null;}
@@ -875,11 +1050,15 @@ function createMechanic(){
     function sync(){
         const d=canvas.dataset;
         d.count=count;d.tone=tone;d.target=target;
-        d.motion=waves.length||brushUntil?'wave':'idle';d.tiles=points.length;d.crossings=brushCount;
+        d.mark=mark?'YUCH':'';
+        d.motion=waves.length||brushUntil||mark&&performance.now()/1000<mark.end?'wave':'idle';
+        d.tiles=points.length;d.crossings=brushCount;
     }
     function repaint(){
         if(document.hidden)return;
-        animate(points,cols,tone,waves,performance.now()/1000);
+        const t=performance.now()/1000;
+        animate(points,cols,tone,waves,t);
+        if(mark)turnSignature(mark,cols,t);
         render.paint(points);
     }
     function resize(force=false){
@@ -899,6 +1078,7 @@ function createMechanic(){
              .map(w=>origin(w));
         }
         points=makeCells(cols,rows);
+        if(mark)mark=signatureTiles(points,cols,rows,mark.start);
         render.size(cols,rows);sync();repaint();
     }
     function origin(w){
@@ -915,18 +1095,21 @@ function createMechanic(){
             tone=waves.shift().palette;sync();
         }
         animate(points,cols,tone,waves,t);
+        if(mark)turnSignature(mark,cols,t);
         render.paint(points);
-        if(waves.length||brushUntil)frame=requestAnimationFrame(tick);
+        if(waves.length||brushUntil||mark&&t<mark.end)frame=requestAnimationFrame(tick);
+        else sync();
     }
     function nextTone(){
-        const choices=ramps.map((_,i)=>i).filter(i=>!history.includes(i)&&difference(i,target)>104);
-        const contrast=choices.filter(i=>difference(i,tone)>85);
-        const next=pick(contrast.length?contrast:choices.length?choices:ramps.map((_,i)=>i).filter(i=>difference(i,target)>79));
-        history.push(next);if(history.length>6)history.shift();
-        return next;
+        if(index===order.length){order=colourOrder(order.slice(-6));index=0;}
+        return order[index++];
     }
     function input(u,v){
         if(!points.length)return null;
+        if(mark){
+            for(const {m} of mark.pieces){m.badge=-1;m.fold=0;}
+            mark=null;
+        }
         const x=Math.min(cols-1,Math.floor(clamp01(u)*cols)),y=Math.min(rows-1,Math.floor(clamp01(v)*rows));
         target=nextTone();count++;
         const wave=origin(createWave(cols,rows,x,y,target,performance.now()/1000));
@@ -946,13 +1129,22 @@ function createMechanic(){
         const r=canvas.getBoundingClientRect();
         const u=clamp01((e.clientX-r.left)/r.width),v=clamp01((e.clientY-r.top)/r.height);
         const made=input(u,v);if(!made)return;
-        const ptr={u,v,startU:u,startV:v,stamp:e.timeStamp,last:performance.now()/1000,
+        // Use generous corner zones, clear of the rounded edge and home bar.
+        // Only a single, uninterrupted downward diagonal can arm each step.
+        let diagonal=v<.16?(u>.81?1:u<.19&&firstStroke?2:0):0;
+        firstStroke=false;
+        if(fingers.size){
+            diagonal=0;
+            for(const f of fingers.values())f.diagonal=0;
+        }
+        const ptr={u,v,startU:u,startV:v,diagonal,stamp:e.timeStamp,last:performance.now()/1000,
                    voice:made.voice,ink:chooseInk(made.palette),drawing:false};
         fingers.set(e.pointerId,ptr);
         try{canvas.setPointerCapture(e.pointerId);}catch(_){}
     }
     function moveSample(p,e,r,now){
         const u=clamp01((e.clientX-r.left)/r.width),v=clamp01((e.clientY-r.top)/r.height);
+        if(p.diagonal&&Math.abs((p.diagonal===1?1-u:u)-v)>.32)p.diagonal=0;
         if(!p.drawing&&Math.hypot((u-p.startU)*r.width,(v-p.startV)*r.height)<5)return;
         const span=Math.hypot((u-p.u)*cols,(v-p.v)*rows);
         const delta=Math.max(.004,((e.timeStamp-p.stamp)/1000)||now-p.last);
@@ -993,14 +1185,23 @@ function createMechanic(){
         if(canvas.hasPointerCapture?.(e.pointerId))canvas.releasePointerCapture(e.pointerId);
     }
     function clearFingers(){
+        firstStroke=false;
         for(const p of fingers.values())if(p.drawing)scaleSound.release(p.voice);
         fingers.clear();
     }
     function onUp(e){
         // Some screens report the final few pixels only on pointerup.
-        if(fingers.has(e.pointerId))onMove(e);
+        const p=fingers.get(e.pointerId);
+        if(p)onMove(e);
         scaleSound.resume?.();
         endStroke(e);
+        if(!p?.drawing||!p.diagonal||p.v<=.84||fingers.size)return;
+        if(p.diagonal===1&&p.u<.19)firstStroke=true;
+        if(p.diagonal===2&&p.u>.81){
+            mark=signatureTiles(points,cols,rows,performance.now()/1000);
+            sync();
+            if(!frame)frame=requestAnimationFrame(tick);
+        }
     }
     bindRenderer();resize();
     window.addEventListener('blur',clearFingers);
@@ -1009,11 +1210,11 @@ function createMechanic(){
     window.addEventListener('pageshow',()=>{resize();if(!frame)tick();});
     window.addEventListener('keydown',e=>{
         if(e.repeat||e.ctrlKey||e.altKey||e.metaKey)return;
-        if(e.key===' '||e.key==='Enter'){e.preventDefault();input(.5,.5);}
+        if(e.key===' '||e.key==='Enter'){e.preventDefault();firstStroke=false;input(.5,.5);}
     });
     document.addEventListener('visibilitychange',()=>{
         if(document.hidden){
-            fingers.clear();scaleSound.silence();cancelAnimationFrame(frame);frame=0;
+            clearFingers();scaleSound.silence();cancelAnimationFrame(frame);frame=0;
         }else{resize();if(!frame)tick();}
     });
 }
@@ -1023,7 +1224,7 @@ createMechanic();
 </script>
 <script id="yuch-pwa-loader">
 (()=>{
- const VERSION="0.4.0", REQUIRED=["./index.html"];
+ const VERSION="0.5.0", REQUIRED=["./index.html"];
  const set=(state,text)=>{document.documentElement.dataset.yuchOffline=state;document.documentElement.dataset.yuchOfflineDetail=text;};
  const workerVersion=controller=>new Promise(resolve=>{if(!controller)return resolve(null);const ch=new MessageChannel();const timeout=setTimeout(()=>{ch.port1.close();resolve(null);},1000);ch.port1.onmessage=e=>{clearTimeout(timeout);ch.port1.close();resolve(e.data);};try{controller.postMessage('YUCH_VERSION',[ch.port2]);}catch(e){clearTimeout(timeout);resolve(null);}});
  async function verify(reg){
